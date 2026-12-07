@@ -1088,6 +1088,15 @@ static void cap_set(GLenum cap, int on) {
 }
 GL(glEnable, void, GLenum cap) { cap_set(cap, 1); }
 GL(glDisable, void, GLenum cap) { cap_set(cap, 0); }
+// Scaleform (Jackbox) reads GL_SCISSOR_TEST back every frame to restore it; the caps cap_set takes without keeping read as off
+GL(glIsEnabled, uint32_t, GLenum cap) {
+    uint8_t *c = cap_of(cap);
+    if (c) return *c;
+    if (cap == GL_COLOR_TABLE) return S.color_table != 0;
+    if (cap == GL_FRAMEBUFFER_SRGB) return S.srgb;
+    RED1("glIsEnabled(%#x) not implemented (off)", cap);
+    return 0;
+}
 GL(glColorMask, void, uint32_t r, uint32_t g, uint32_t b, uint32_t a) { S.cmask = (r & 0xff ? 1 : 0) | (g & 0xff ? 2 : 0) | (b & 0xff ? 4 : 0) | (a & 0xff ? 8 : 0); }
 GL(glDepthMask, void, uint32_t m) { S.dmask = (m & 0xff) != 0; }
 GL(glDepthFunc, void, GLenum f) { if (f >= GL_NEVER && f <= GL_NEVER + 7) S.dfunc = f; }
@@ -1170,6 +1179,8 @@ GL(glGetIntegerv, void, GLenum p, GLint *v) {
         case GL_MAX_TEXTURE_IMAGE_UNITS: *v = 32; return;
         case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: *v = NUNITS; return;
         case GL_MAX_VERTEX_UNIFORM_VECTORS: case GL_MAX_FRAGMENT_UNIFORM_VECTORS: *v = 1024; return;
+        case 0x8b49: case 0x8b4a: *v = 4 * 1024; return;   // MAX_FRAGMENT / VERTEX_UNIFORM_COMPONENTS: the vectors' 1024, counted in floats
+        case 0x8a34: *v = 256; return;   // UNIFORM_BUFFER_OFFSET_ALIGNMENT: Metal's constant buffer offsets
         case GL_MAX_VARYING_VECTORS: *v = 31; return;
         case GL_MAX_SAMPLES: *v = 8; return;
         case GL_SAMPLE_BUFFERS: case GL_SAMPLES: *v = 0; return;   // the window surface is not multisampled
@@ -1260,6 +1271,13 @@ GLB(glMapBufferRange, void *, GLenum target, GLintptr off, GLsizeiptr len, GLbit
     } else if (b->use > atomic_load(&g_done) && !(access & (0x40 /* PERSISTENT */ | 0x20 /* UNSYNCHRONIZED */)))
         RED1("glMapBufferRange of a buffer the GPU may still read: not waited for");
     return (uint8_t *)b->mb.contents + off;
+}
+// The whole buffer (Scaleform maps its vertex and index streams this way: glBufferData(NULL) to orphan, then a write-only map): READ_ONLY / WRITE_ONLY / READ_WRITE as the range bits
+GLB(glMapBuffer, void *, GLenum target, GLenum access) {
+    buf_t *b = bound_buf(target);
+    if (!b || !b->mb) { RED1("glMapBuffer(%#x) with no buffer bound", target); return NULL; }
+    GLbitfield bits = access == 0x88b8 ? 1 : access == 0x88b9 ? 2 : 3;   // READ_ONLY → MAP_READ_BIT, WRITE_ONLY → MAP_WRITE_BIT, READ_WRITE → both
+    return h_glMapBufferRange(target, 0, (GLsizeiptr)b->size, bits);
 }
 GL(glUnmapBuffer, uint32_t, GLenum target) { (void)target; return 1; }
 GL(glFlushMappedBufferRange, void, GLenum target, GLintptr off, GLsizeiptr len) { (void)target; (void)off; (void)len; }   // shared memory: nothing to flush
@@ -1469,6 +1487,7 @@ GLB(glBindFramebuffer, void, GLenum target, GLuint f) {
     S.fb = f;   // the pass ends at the next draw or clear into another framebuffer (pass_ensure)
 }
 GL(glCheckFramebufferStatus, GLenum, GLenum target) { (void)target; return GL_FRAMEBUFFER_COMPLETE; }
+GL(glIsFramebuffer, uint32_t, GLuint f) { return fb_of(f) != NULL; }
 // One colour attachment: GL_NONE (LÖVE's depth-only canvases) and attachment 0 are the same draw buffer here
 GL(glDrawBuffers, void, GLsizei n, const GLenum *b) { if (n > 1) RED1("glDrawBuffers of %d buffers (one colour attachment is implemented)", n); (void)b; }
 GL(glDrawBuffer, void, GLenum b) { (void)b; }
@@ -1711,6 +1730,11 @@ GL(glGetProgramiv, void, GLuint pr, GLenum p, GLint *v) {
 }
 GL(glDeleteProgram, void, GLuint pr) { prog_t *p = prog_of(pr); if (!p) return; prog_clear(p); free(g_sps[pr]); g_sps[pr] = NULL; if (S.prog == pr) S.prog = 0; }
 GL(glUseProgram, void, GLuint pr) { S.prog = pr; }
+GL(glIsProgram, uint32_t, GLuint pr) { return prog_of(pr) != NULL; }
+// One colour attachment (fb_t): the fragment shader's output is colour 0 whatever its name, so only another colour number needs anything
+GL(glBindFragDataLocation, void, GLuint pr, GLuint color, const GLchar *name) { (void)pr; if (color) RED1("glBindFragDataLocation(%s → colour %u): one colour attachment is implemented", name ? name : "?", color); }
+// No sampler objects: binding 0 is each texture's own parameters, which is all there is
+GL(glBindSampler, void, GLuint unit, GLuint smp) { if (smp) RED1("glBindSampler(%u, %u): sampler objects are not implemented (the texture's parameters are used)", unit, smp); }
 GL(glGetAttribLocation, GLint, GLuint pr, const GLchar *name) {
     prog_t *p = prog_of(pr); if (!p || !p->linked) return -1;
     for (int i = 0; i < p->si[0]->na; i++) if (!strcmp(p->si[0]->a[i].name, name)) return p->amap[p->si[0]->a[i].slot];
@@ -1733,9 +1757,15 @@ GL(glGetShaderPrecisionFormat, void, GLenum stage, GLenum prec, GLint *range, GL
     if (range) { range[0] = fl ? 127 : 31; range[1] = fl ? 127 : 30; }
     if (precision) *precision = fl ? 23 : 0;
 }
+// The elements of a split sampler array (gl_shaders.py split_sampler_arrays) are uniforms of their own named <array>[k]: found by that whole name, and <array> alone is element 0
+static int uni_by_name(const prog_t *p, const char *name) { for (int i = 0; i < p->nu; i++) if (!strcmp(p->u[i].name, name)) return i; return -1; }
 GL(glGetUniformLocation, GLint, GLuint pr, const GLchar *name) {
     prog_t *p = prog_of(pr); if (!p || !p->linked) return -1;
-    char nm[64]; strlcpy(nm, name, sizeof nm); int elem = 0;
+    int whole = uni_by_name(p, name);
+    if (whole >= 0) return whole * 4096;
+    char nm[64];
+    if (!strchr(name, '[')) { snprintf(nm, sizeof nm, "%s[0]", name); if ((whole = uni_by_name(p, nm)) >= 0) return whole * 4096; }
+    strlcpy(nm, name, sizeof nm); int elem = 0;
     char *br = strchr(nm, '[');
     if (br) { elem = atoi(br + 1); *br = 0; }
     for (int i = 0; i < p->nu; i++) if (!strcmp(p->u[i].name, nm)) return (elem < 0 || elem >= (p->u[i].count ? p->u[i].count : 1)) ? -1 : i * 4096 + elem;
@@ -1749,7 +1779,18 @@ static void uni_write(GLint loc, GLsizei count, const void *v, int comps, int is
     int i = loc / 4096, el = loc % 4096;
     if (i >= p->nu) return;
     puni_t *u = &p->u[i];
-    if (is_samp(u->type)) { if (is_int) u->unit = *(const GLint *)v; return; }
+    if (is_samp(u->type)) {
+        if (!is_int) return;
+        u->unit = *(const GLint *)v;
+        // glUniform1iv on a split sampler array's element sets the elements after it too (Scaleform: the units of tex[0..n-1] in one call)
+        const char *br = strrchr(u->name, '['); if (!br) return;
+        for (GLsizei k = 1; k < count; k++) {
+            char nm[64]; snprintf(nm, sizeof nm, "%.*s[%d]", (int)(br - u->name), u->name, atoi(br + 1) + k);
+            int j = uni_by_name(p, nm); if (j < 0) break;
+            p->u[j].unit = ((const GLint *)v)[k];
+        }
+        return;
+    }
     int n = u->count ? u->count : 1, rows = cols ? comps / cols : comps, size = cols ? cols * 16 : 16;
     if (el + count > n) count = n - el;
     for (int st = 0; st < 2; st++) {
@@ -1906,8 +1947,13 @@ EGL(eglCreateWindowSurface, EGLSurface, EGLDisplay d, EGLConfig cfg, void *win, 
     return (EGLSurface)(uintptr_t)3;
 }
 EGL(eglDestroySurface, EGLBoolean, EGLDisplay d, EGLSurface s) { (void)d; (void)s; return EGL_TRUE; }
+// What eglMakeCurrent made current on this thread (EGL's current context is per thread): Scaleform asks before it draws
+static __thread EGLDisplay g_cur_dpy; static __thread EGLContext g_cur_ctx;
+EGL(eglGetCurrentDisplay, EGLDisplay, void) { return g_cur_dpy; }
+EGL(eglGetCurrentContext, EGLContext, void) { return g_cur_ctx; }
 EGL(eglMakeCurrent, EGLBoolean, EGLDisplay d, EGLSurface dr, EGLSurface rd, EGLContext c) {
-    (void)d; (void)rd;
+    (void)rd;
+    g_cur_dpy = c ? d : NULL; g_cur_ctx = c;
     static pthread_t th; static int known, sized;
     if (c && dr) { pthread_t me = pthread_self(); if (!known || !pthread_equal(th, me)) { th = me; known = 1; OLOG("context current on a new thread"); } }
     // a context's viewport and scissor box start as its first drawable's size (LÖVE reads them back at start)

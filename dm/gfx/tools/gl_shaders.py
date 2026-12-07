@@ -18,7 +18,7 @@
 #   a:<name>=<slot>:<type>                       a vertex input, [[attribute(slot)]]
 #   u:<name>=<offset>:<type>:<count>:<stride>    a member of the default uniform block (count 0 = not an array)
 #   b:<slot>:<size>                              the default uniform block: its buffer slot and size in bytes
-#   t:<name>=<slot>:<type>                       a combined sampler: texture and sampler slot
+#   t:<name>=<slot>:<type>                       a combined sampler: texture and sampler slot (<array>[k]: an element of a sampler array, split_sampler_arrays)
 #   o:<name>=<location>                          a fragment output, [[color(location)]]
 # <TAB> where it came from
 # Usage: gl_shaders.py <input path>... <out dir> [--ios <dir>]   (input paths: the RomFS, the main NSO, capture folders)
@@ -96,7 +96,34 @@ def fixups(t):
         if len(args) == 3 and re.search(r'[A-Za-z_]\w*', re.sub(r'\b[iu]?vec[234]\b', '', args[2])):   # an offset with a variable in it
             s_, p_, o_ = (x.strip() for x in args)
             out.append(t[i:m.start()] + f'texture({s_}, ({p_}) + vec2({o_}) / vec2(textureSize({s_}, 0)))'); i = end
-    return ''.join(out) + t[i:]
+    return split_sampler_arrays(''.join(out) + t[i:])
+
+# A sampler array indexed only by constants becomes one sampler per element (Scaleform's GL 3.2 renderer, Jackbox: `uniform sampler2D tex[2..4];`, read as tex[int(1.0)]):
+# the GL layer binds one texture unit to each sampler. The elements are named <array>_dmsplit<k> here and <array>[k] in the table, the names the game asks GL for.
+# An index that is not a constant is left as it is, and the shader then fails in glslang (`<array>` undeclared)
+SPLIT = '_dmsplit'
+
+def split_sampler_arrays(t):
+    for m in list(re.finditer(r'\buniform\s+((?:lowp|mediump|highp)\s+)?(\w*sampler\w+)\s+(\w+)\s*\[\s*(\d+)\s*\]\s*;', t)):
+        prec, ty, name, n = m.group(1) or '', m.group(2), m.group(3), int(m.group(4))
+        t = t.replace(m.group(0), ' '.join(f'uniform {prec}{ty} {name}{SPLIT}{k};' for k in range(n)), 1)
+        t = re.sub(rf'\b{name}\s*\[\s*(?:int\s*\(\s*(\d+)(?:\.0*)?\s*\)|(\d+))\s*\]', lambda x, name=name: f'{name}{SPLIT}{x.group(1) or x.group(2)}', t)
+    return t
+
+# GLSL 1.10–1.30 (Scaleform's GL 2 renderer, Jackbox: #version 120) → 1.50, which glslang takes for SPIR-V: attribute and varying become in / out by stage, and gl_FragColor /
+# gl_FragData[0] a declared output. Run on the preprocessed text, with the stage it is being translated as (a string from main is tried as each)
+def legacy(t, stage):
+    m = re.match(r'#version\s+1([0-3])\d\b[^\n]*', t)
+    if not m: return t
+    t = '#version 150' + t[m.end():]
+    if stage == 'vert':
+        t = re.sub(r'\battribute\b', 'in', t); t = re.sub(r'\bvarying\b', 'out', t)
+    else:
+        t = re.sub(r'\bvarying\b', 'in', t)
+        if re.search(r'\bgl_Frag(?:Color\b|Data\s*\[\s*0\s*\])', t):
+            t = re.sub(r'\bgl_Frag(?:Color\b|Data\s*\[\s*0\s*\])', 'dm_FragColor', t)
+            t = t.replace('\n', '\nout vec4 dm_FragColor;\n', 1)
+    return t
 
 def glsl_type(t, refl):
     return refl['types'][t]['name'] if t in refl.get('types', {}) else t
@@ -108,7 +135,7 @@ def translate(src, stage, key, tmp):
     r = subprocess.run(['glslangValidator', '-E', '-S', stage, g + '.in'], capture_output=True, text=True)
     if r.returncode: return 'glslang -E: ' + ' | '.join(l for l in (r.stdout + r.stderr).splitlines() if 'ERROR' in l and 'compilation' not in l)[:400]
     pre = r.stdout[r.stdout.find('#version'):]   # warnings come first
-    open(g, 'w').write(fixups(pre))
+    open(g, 'w').write(fixups(legacy(pre, stage)))
     r = subprocess.run(['glslangValidator', '-V', '-R', '--aml', '--amb', '-S', stage, g, '-o', spv], capture_output=True, text=True)
     if r.returncode: return 'glslang: ' + ' | '.join(l for l in (r.stdout + r.stderr).splitlines() if 'ERROR' in l and 'compilation' not in l)[:400]
     refl = json.loads(subprocess.run([SPIRV_CROSS, spv, '--reflect'], capture_output=True, text=True, check=True).stdout)
@@ -141,7 +168,8 @@ def translate(src, stage, key, tmp):
             f.append(f'u:{mb["name"]}={mb["offset"]}:{ty}:{arr[0] if arr else 0}:{mb.get("array_stride", 0)}')
     for t in refl.get('textures', []):
         if t.get('array'): return f'sampler array {t["name"]}'
-        f.append(f't:{t["name"]}={t["binding"]}:{t["type"]}')
+        name = re.sub(SPLIT + r'(\d+)$', r'[\1]', t['name'])
+        f.append(f't:{name}={t["binding"]}:{t["type"]}')
     for k in ('separate_images', 'separate_samplers', 'images', 'ssbos', 'push_constants'):
         if refl.get(k): return f'{k} are not implemented'
     if any(int(x) > 15 for x in re.findall(r'\[\[(?:sampler|buffer)\((\d+)\)\]\]', m)): return 'a buffer or sampler slot above 15'
